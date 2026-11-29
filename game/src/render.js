@@ -282,13 +282,15 @@ function drawParts(G, ctx) {
 function drawDust(G, ctx) {
   for (const d of G.dust) {
     ctx.save();
-    ctx.globalAlpha = Math.max(0, d.life) * 0.8;
+    const life = Math.min(1, Math.max(0, d.life));
+    ctx.globalAlpha = life * 0.8;
     ctx.fillStyle = d.color;
     for (let i = 0; i < d.n; i++) {
       const a = (i / d.n) * Math.PI * 2 + d.life * 3;
-      const r = (1 - d.life) * 46 + 4;
+      const r = (1 - life) * 46 + 4;
+      const spread = 0.35 + 0.65 * (((i * 37) % 10) / 10);
       ctx.beginPath();
-      ctx.arc(d.x + Math.cos(a) * r, d.y + Math.sin(a) * r * 0.6 - (1 - d.life) * 20, 5 + d.life * 5, 0, 7);
+      ctx.arc(d.x + Math.cos(a) * r * spread, d.y + Math.sin(a) * r * 0.6 * spread - (1 - life) * 20, 5 + life * 5, 0, 7);
       ctx.fill();
     }
     ctx.restore();
