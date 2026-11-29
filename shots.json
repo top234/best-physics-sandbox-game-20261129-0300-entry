@@ -1,6 +1,8 @@
-[
-  { "name": "1-collapse.jpg", "query": "?shot=collapse&seed=11" },
-  { "name": "2-build.jpg", "query": "?shot=build&seed=11" },
-  { "name": "3-vehicle.jpg", "query": "?shot=vehicle&seed=11" },
-  { "name": "4-bridge.jpg", "query": "?shot=bridge&seed=11" }
-]
+{
+  "shots": [
+    { "file": "1-flight.jpg", "url": "/?shot=flight&seed=20261129", "note": "Cover: big wild flying machine (3 balloons, spinning props, smoke trail) in a bright blue sky, sun and clouds, ground far below." },
+    { "file": "2-crash.jpg", "url": "/?shot=crash&seed=20261129", "note": "Machine breaking apart mid-air: balloon popped, beams flying, joints snapped, debris and sparks." },
+    { "file": "3-build.jpg", "url": "/?shot=build&seed=20261129", "note": "Full toolbar below with big icons and bold labels, half-built machine on the launchpad." },
+    { "file": "4-rings.jpg", "url": "/?shot=rings&seed=20261129", "note": "Machine flying through a golden ring with the cargo crate hanging on a rope below it." }
+  ]
+}

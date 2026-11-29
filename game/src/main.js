@@ -1,133 +1,235 @@
-// WRECKYARD main: game state, UI hit-testing, fixed-timestep loop.
-// Boot: read ?shot=, build the staged scene or the title screen, then run.
-import { WORLD } from './config.js';
-import { createEngine, stepEngine } from './engine.js';
-import { createToolState, selectTool, clearAll } from './tools.js';
-import { createWorld, updateDust, updateChallenge, startChallenge, addBurst } from './world.js';
-import { createAudio } from './audio.js';
-import { createCamera, bindInput, fitCamera, toggleSim } from './input.js';
-import { render, toolbarLayout } from './render.js';
-import { buildShot } from './shots.js';
+// SKYHOOK main: game loop, state machine, scoring and input wiring.
+// One job: hold the whole game together and run it every frame.
+import { CFG, PART_DEFS } from './config.js';
+import { Engine } from './engine.js';
+import { SkyWorld, ChallengeRun } from './world.js';
+import { Toolbar, placePart, partAt, DRAG_TOOLS } from './tools.js';
+import { Camera, Input } from './input.js';
+import { drawScene } from './render.js';
+import { AudioSys } from './audio.js';
+import { buildShot, buildFlyingMachine } from './shots.js';
+import { spawnCrate, fireCannon, erasePart } from './parts.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-
 const params = new URLSearchParams(location.search);
-const shotName = params.get('shot');
-const seed = parseInt(params.get('seed') || '11', 10) || 11;
+const SHOT = params.get('shot');
+const SEED = parseInt(params.get('seed') || '20261129', 10);
 
-const G = {
-  engine: createEngine(),
-  parts: [],
-  nextId: 1,
-  tool: createToolState(),
-  camera: createCamera(),
-  scenery: createWorld(seed),
-  audio: createAudio(),
-  dust: [],
-  screen: 'title',
-  showHelp: false,
-  simRunning: false,
-  speed: 1,
-  gravityMode: 'normal',
-  wind: 0,
-  challenge: 'free',
-  challengeState: null,
-  gap: [0, 0],
-  target: null,
-  flagX: 0,
-  score: 0,
-  stars: { bridge: 0, tower: 0, launch: 0 },
-  bestHeight: 0,
-  message: '',
-  slowmo: 0,
-  shake: 0,
-  mouse: { x: 800, y: 300 },
-  shotMode: null,
-  titleBtns: [],
-  sfx(name) { G.audio.sfx(name); },
+const engine = new Engine();
+const world = new SkyWorld(SEED);
+const run = new ChallengeRun();
+const toolbar = new Toolbar();
+const cam = new Camera();
+const audio = new AudioSys();
+
+const S = {
+  engine, parts: [], world, run, toolbar, cam, audio,
+  time: 0, showTitle: !SHOT, showHelp: false, shot: SHOT || null,
+  dragStart: null, dragNow: null, grabbed: null, grabOff: { x: 0, y: 0 },
+  panStart: null, panCam: null, _lx: 0, _ly: 0, snapBurst: 0,
 };
-window.WRECKYARD = G; // exposed for headless checks + debugging
 
-// --- UI hit-testing (screen space, backing pixels) -----------------------
-G.uiHit = function (sx, sy, cw, ch) {
-  if (G.screen === 'title' && G.titleBtns.length) {
-    for (const b of G.titleBtns) {
-      if (sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h) {
-        startChallenge(G, b.id);
-        G.sfx('click');
-        return true;
+function onEngineEvent(e) {
+  if (e.type === 'snap') {
+    audio.snap();
+    world.addFx('spark', e.x, e.y, 14, 1.4);
+    world.addFx('debris', e.x, e.y, 5, 1.1);
+    world.shake = Math.min(1, world.shake + 0.5);
+    S.snapBurst++;
+    if (S.snapBurst >= 3) { world.slowmo = 0.9; S.snapBurst = 0; }
+  } else if (e.type === 'pop') {
+    audio.pop();
+    world.addFx('spark', e.x, e.y, 22, 1.6);
+    world.shake = Math.min(1, world.shake + 0.3);
+  } else if (e.type === 'impact') {
+    audio.thud(e.mag);
+    world.addFx('dust', e.x, e.y - 8, Math.min(18, 4 + e.mag), 1.2);
+    if (e.mag > 6) {
+      world.debris.push({ x: e.x + (Math.random() - 0.5) * 40, y: CFG.GROUND_Y - 2, rot: Math.random() * 3, w: 20 + Math.random() * 30, color: ['#b5772f', '#8fa3b8', '#ff5a3c'][Math.floor(Math.random() * 3)] });
+      world.shake = Math.min(1, world.shake + 0.4);
+    }
+  } else if (e.type === 'thud') {
+    audio.thud(e.mag * 0.5);
+    world.addFx('dust', e.x, e.y - 6, 6, 1);
+  }
+}
+
+function toggleFly() {
+  engine.running = !engine.running;
+  if (engine.running) {
+    S.showTitle = false;
+    audio.ensure(); audio.startMusic();
+    for (const part of S.parts) {
+      for (const p of part.particles) if (p.kind === 'rocket') p.thrust = 2.5;
+    }
+  }
+}
+
+function clearAll() {
+  engine.clear(); S.parts.length = 0; world.fx = []; world.debris = [];
+  world.rings.forEach(r => r.hit = false);
+  run.reset(run.id);
+}
+function resetGame() { clearAll(); cam.x = 650; cam.y = 330; cam.zoom = 1; }
+function nextChallenge() {
+  const ids = ['free', 'aloft', 'rings', 'lifter'];
+  const i = ids.indexOf(run.id);
+  const nid = ids[(i + 1) % ids.length];
+  clearAll();
+  run.reset(nid);
+  if (nid === 'lifter') { const c = spawnCrate(engine, 650, 560); if (c) S.parts.push(c); }
+  if (nid === 'rings') world.rings.forEach(r => r.hit = false);
+}
+function fireAllCannons() {
+  for (const part of S.parts) {
+    if (part.type === 'cannon') {
+      const ball = fireCannon(engine, part);
+      if (ball) { audio.shoot(); world.addFx('smoke', ball.x, ball.y, 4, 0.7); }
+    }
+  }
+}
+
+// ---- input wiring ----
+const input = new Input(canvas, cam, {
+  onDown(wx, wy, sx, sy, button) {
+    audio.ensure();
+    if (sy > CFG.H - CFG.TOOLBAR_H) {
+      const id = toolbar.hit(sx, sy);
+      if (id) { toolbar.select(id); audio.click(); }
+      return;
+    }
+    if (S.showTitle) { S.showTitle = false; audio.ensure(); audio.startMusic(); return; }
+    if (button === 2) { // right click erases
+      const part = partAt(engine, S.parts, wx, wy, 40);
+      if (part) { erasePart(engine, part); S.parts.splice(S.parts.indexOf(part), 1); audio.click(); }
+      return;
+    }
+    const tool = toolbar.selected;
+    if (tool === 'erase') {
+      const part = partAt(engine, S.parts, wx, wy, 40);
+      if (part) { erasePart(engine, part); S.parts.splice(S.parts.indexOf(part), 1); audio.click(); }
+      return;
+    }
+    if (tool === 'grab') {
+      let best = null, bd = 46;
+      for (const part of S.parts) for (const p of part.particles) {
+        if (p.dead) continue;
+        const d = Math.hypot(p.x - wx, p.y - wy);
+        if (d < bd) { bd = d; best = p; }
+      }
+      if (best) { S.grabbed = best; S.grabOff = { x: best.x - wx, y: best.y - wy }; }
+      else { S.panStart = { x: sx, y: sy }; S.panCam = { x: cam.x, y: cam.y }; }
+      return;
+    }
+    if (DRAG_TOOLS.has(tool)) { S.dragStart = { x: wx, y: wy }; S.dragNow = { x: wx, y: wy }; return; }
+    // click-to-spawn tools
+    const part = placePart(engine, tool, wx, wy, wx, wy);
+    if (part) {
+      S.parts.push(part);
+      audio.click();
+      if (tool === 'prop' || tool === 'rocket') {
+        // aim along the drag the player just made, else default
+        const p = part.particles[0];
+        if (tool === 'prop') p.angle = 0;
       }
     }
-    return false;
-  }
-  for (const b of toolbarLayout(cw, ch)) {
-    if (sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h) {
-      if (b.kind === 'part') selectTool(G, b.id);
-      else if (b.id === 'play') toggleSim(G);
-      else if (b.id === 'grav') G.gravityMode = G.gravityMode === 'normal' ? 'low' : G.gravityMode === 'low' ? 'flip' : 'normal';
-      else if (b.id === 'wind') G.wind = G.wind === 0 ? 1 : G.wind === 1 ? -1 : 0;
-      else if (b.id === 'erase') G.tool.mode = G.tool.mode === 'erase' ? 'build' : 'erase';
-      else if (b.id === 'clear') clearAll(G);
-      G.sfx('click');
-      return true;
+  },
+  onMove(wx, wy, sx, sy, down) {
+    if (S.dragStart) S.dragNow = { x: wx, y: wy };
+    if (S.grabbed) {
+      const p = S.grabbed;
+      p.x = wx + S.grabOff.x; p.y = wy + S.grabOff.y;
+      p.ox = p.x; p.oy = p.y;
     }
-  }
-  return false;
-};
+    if (S.panStart) {
+      cam.x = S.panCam.x - (sx - S.panStart.x) / cam.zoom;
+      cam.y = S.panCam.y - (sy - S.panStart.y) / cam.zoom;
+      cam.clamp();
+    }
+  },
+  onUp(wx, wy, sx, sy, button) {
+    if (S.dragStart) {
+      const tool = toolbar.selected;
+      const d = Math.hypot(wx - S.dragStart.x, wy - S.dragStart.y);
+      if (d > 14) {
+        const part = placePart(engine, tool, S.dragStart.x, S.dragStart.y, wx, wy);
+        if (part) { S.parts.push(part); audio.click(); }
+      } else {
+        // a plain click with a beam tool drops a short beam
+        const part = placePart(engine, tool, wx - 39, wy, wx + 39, wy);
+        if (part) { S.parts.push(part); audio.click(); }
+      }
+      S.dragStart = null; S.dragNow = null;
+    }
+    S.grabbed = null; S.panStart = null;
+  },
+  onWheel(dy, sx, sy) { cam.zoomAt(sx, sy, dy > 0 ? 0.9 : 1.11); },
+  onKey(code, key) {
+    audio.ensure();
+    if (code === 'Space') { toggleFly(); return; }
+    if (code === 'KeyG') { engine.gravityFlip *= -1; audio.click(); return; }
+    if (code === 'KeyW') { engine.windTarget = (Math.random() < 0.5 ? -1 : 1) * CFG.WIND_MAX * 2.4; engine.windTimer = 3000; audio.noise(0.4, 0.2, 1200); return; }
+    if (code === 'KeyF') { fireAllCannons(); return; }
+    if (code === 'KeyB') { toolbar.select('wood'); return; }
+    if (code === 'KeyC') { clearAll(); audio.click(); return; }
+    if (code === 'KeyR') { resetGame(); return; }
+    if (code === 'KeyH') { S.showHelp = !S.showHelp; return; }
+    if (code === 'KeyM') { audio.setMuted(!audio.muted); return; }
+    if (code === 'KeyN') { nextChallenge(); audio.click(); return; }
+    if (code === 'Digit1' || code === 'Digit2' || code === 'Digit3' || code === 'Digit4' || code === 'Digit5' || code === 'Digit6' || code === 'Digit7' || code === 'Digit8' || code === 'Digit9' || code === 'Digit0') {
+      toolbar.selectByKey(key); audio.click(); return;
+    }
+    if (code === 'KeyX') { toolbar.select('erase'); return; }
+  },
+});
+input.attach();
 
-// --- boot ---------------------------------------------------------------
-function resize() {
-  canvas.width = 1280;
-  canvas.height = 720;
-  fitCamera(G.camera, canvas.width, canvas.height);
-}
-resize();
-bindInput(G, canvas);
-
-if (shotName) {
-  try { buildShot(G, shotName, seed); } catch (err) { console.error('shot failed', err); G.screen = 'play'; }
+// ---- staged shots ----
+if (SHOT) {
+  const kind = ['flight', 'crash', 'build', 'rings'].includes(SHOT) ? SHOT : 'flight';
+  if (kind === 'rings') run.reset('rings');
+  buildShot(engine, S.parts, world, run, cam, kind);
+  S.showTitle = false;
 } else {
-  startChallenge(G, 'free');
-  G.screen = 'title';
+  // a starter machine on the launchpad so the first screen is never empty
+  buildFlyingMachine(engine, S.parts, 650, 520);
 }
 
-// --- main loop -----------------------------------------------------------
 let last = performance.now();
-let acc = 0;
+let smokeTimer = 0;
 function frame(now) {
-  requestAnimationFrame(frame);
-  let dt = Math.min(0.05, (now - last) / 1000);
+  const rawDt = Math.min(0.05, (now - last) / 1000);
   last = now;
-  G.audio.musicTick();
-  // Slow-mo on big collapses, then ease back.
-  const scale = G.slowmo > 0 ? 0.45 : 1;
-  if (G.slowmo > 0) G.slowmo -= dt;
-  G.shake = Math.max(0, (G.shake || 0) - dt * 26);
-  const cam = G.camera;
-  cam.zoom += (cam.tzoom - cam.zoom) * 0.12;
-  cam.x += (cam.tx - cam.x) * 0.12;
-  cam.y += (cam.ty - cam.y) * 0.12;
-  if (G.simRunning) {
-    acc += dt * G.speed * scale;
-    const step = 1 / 60;
-    let n = 0;
-    while (acc >= step && n < 5) {
-      stepEngine(G.engine, G, step);
-      acc -= step;
-      n++;
-      // Snap feedback: dust + crack + shake.
-      if (G.engine.snapped.length) {
-        for (const s of G.engine.snapped) addBurst(G, s.x, s.y, 14, '#ffd94a');
-        G.sfx('crack');
-        G.shake = Math.min(10, (G.shake || 0) + 5);
-        G.score += 2;
-        if (G.engine.snapped.length >= 3) G.slowmo = 0.5;
-      }
-      updateChallenge(G, step);
-    }
+  S.time += rawDt;
+  const dt = world.slowmo > 0 ? rawDt * 0.35 : rawDt;
+  // cannon cooldowns + iron-ball lifetime
+  for (const part of S.parts) for (const p of part.particles) {
+    if (p.cool > 0) p.cool -= dt;
+    if (p.kind === 'ball' && p.life !== undefined) { p.life -= dt; if (p.life <= 0) p.dead = true; }
   }
-  updateDust(G, dt);
-  render(G, ctx, canvas.width, canvas.height);
+  if (engine.running) {
+    engine.step(dt, onEngineEvent);
+    smokeTimer -= dt;
+    if (smokeTimer <= 0) {
+      smokeTimer = 0.12;
+      for (const part of S.parts) for (const p of part.particles) {
+        if (p.kind === 'prop') world.addFx('smoke', p.x - Math.cos(p.angle) * 26, p.y - Math.sin(p.angle) * 26, 1, 0.5);
+        if (p.kind === 'rocket' && p.thrust > 0) world.addFx('smoke', p.x - Math.cos(p.angle) * 20, p.y - Math.sin(p.angle) * 20, 2, 0.8);
+      }
+    }
+    run.update(dt, engine, S.parts, world);
+    if (run.won && !S._fanfared) { S._fanfared = true; audio.fanfare(); }
+    if (!run.won) S._fanfared = false;
+    // camera follows the machine
+    const c = world.machineCenter(S.parts);
+    if (c && !SHOT) cam.follow(c.x, Math.min(c.y, 300), rawDt);
+  }
+  world.update(rawDt, engine);
+  drawScene(ctx, S);
+  if (!S._ready) { S._ready = true; window.__skyhookReady = true; }
+  requestAnimationFrame(frame);
 }
+window.__skyhook = S;
+window.__skyhookEngine = engine;
 requestAnimationFrame(frame);

@@ -1,6 +1,8 @@
-// WRECKYARD dev server: serves game/ as plain static files on localhost.
-// Node 22, standard library only. Usage: `node serve.ts --port 8080`
-// then open http://localhost:8080 (or /?shot=collapse&seed=11).
+// SKYHOOK — tiny static server for game/ (Node 22, standard library only).
+// `node serve.ts` serves game/ on http://localhost:8080 (or --port N).
+// It sends the MIME types a browser game needs, refuses any path outside
+// game/, and otherwise does nothing clever: a dev convenience, not a
+// web server for the internet.
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -48,11 +50,10 @@ createServer((request, response) => {
     return;
   }
   response.writeHead(200, {
-    'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
-    'content-length': size,
-    'cache-control': 'no-store',
+    'Content-Type': MIME[extname(file)] ?? 'application/octet-stream',
+    'Content-Length': size,
   });
   createReadStream(file).pipe(response);
-}).listen(port, '127.0.0.1', () => {
-  console.log(`WRECKYARD game/ is on http://localhost:${port}`);
+}).listen(port, () => {
+  console.log('SKYHOOK serving game/ on http://localhost:' + port);
 });

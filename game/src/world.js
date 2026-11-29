@@ -1,116 +1,114 @@
-// WRECKYARD world: yard scenery, dust/spark effects, challenge setup and
-// win checks, scoring and stars. Scenery is generated once per seed.
-import { WORLD, CHALLENGES, rng } from './config.js';
-import { spawnPart } from './parts.js';
-import { addParticle } from './engine.js';
+// SKYHOOK world: sky dressing, clouds, birds, rings, debris particles,
+// wind display and the three challenges + free play scoring.
+import { CFG, CHALLENGES, clamp, mulberry32 } from './config.js';
 
-export function createWorld(seed) {
-  const r = rng(seed || 7);
-  const clouds = [];
-  for (let i = 0; i < 6; i++) clouds.push({ x: r() * WORLD.width, y: 40 + r() * 130, s: 0.7 + r() * 0.9, v: 4 + r() * 7 });
-  const crates = [];
-  for (let i = 0; i < 5; i++) crates.push({ x: 60 + r() * 220, y: WORLD.groundY - 26 - (i % 2) * 52, s: 44 + r() * 14, rot: (r() - 0.5) * 0.2 });
-  const tires = [];
-  for (let i = 0; i < 4; i++) tires.push({ x: 1330 + r() * 200, y: WORLD.groundY - 18 - (i % 2) * 34, r: 20 + r() * 8 });
-  return { seed, clouds, crates, tires, craneX: 1180 };
-}
-
-// Dust / spark bursts. Each burst: {x,y,n,color,life}
-export function addBurst(G, x, y, n, color) {
-  G.dust.push({ x, y, n, color, life: 1 });
-}
-
-export function updateDust(G, dt) {
-  for (const d of G.dust) d.life -= dt * 1.4;
-  G.dust = G.dust.filter((d) => d.life > 0);
-  // Clouds drift.
-  for (const c of G.scenery.clouds) { c.x += c.v * dt; if (c.x > WORLD.width + 120) c.x = -120; }
-}
-
-// --- Challenges ----------------------------------------------------------
-
-export function startChallenge(G, id) {
-  G.challenge = id;
-  G.challengeState = { started: 0, won: false, stars: 0, holdT: 0, ballSpawned: false, t: 0 };
-  G.gap = CHALLENGES[id]?.gap || [0, 0];
-  G.target = CHALLENGES[id]?.target || null;
-  G.flagX = CHALLENGES[id]?.flagX || 0;
-  // Clear the yard, keep scenery.
-  G.engine.particles.length = 0;
-  G.engine.constraints.length = 0;
-  G.parts.length = 0;
-  G.dust.length = 0;
-  if (id === 'bridge') {
-    // Two fixed steel anchor posts at the gap edges — beams weld to them,
-    // and the ball's path stays clear (crates on the path blocked it).
-    const [g0, g1] = G.gap;
-    addParticle(G.engine, g0, WORLD.groundY - 14, { fixed: true, kind: 'anchor', partId: -2, r: 9 });
-    addParticle(G.engine, g1, WORLD.groundY - 14, { fixed: true, kind: 'anchor', partId: -2, r: 9 });
-    spawnPart(G, 'ball', 600, WORLD.groundY - 22);
-    G.message = 'Build a bridge across the gap, then press SPACE to roll the ball!';
-  } else if (id === 'tower') {
-    spawnPart(G, 'crate', 800, WORLD.groundY - 36);
-    G.message = 'Build the tallest tower you can in 60 seconds!';
-  } else if (id === 'launch') {
-    spawnPart(G, 'ball', 240, WORLD.groundY - 22);
-    spawnPart(G, 'spring', 300, WORLD.groundY - 40, { x2: 380, y2: WORLD.groundY - 90 });
-    G.message = 'Build a launcher, then press SPACE and fling the ball into the ring!';
-  } else {
-    G.message = '';
+export class SkyWorld {
+  constructor(seed) {
+    this.rng = mulberry32(seed || 12345);
+    this.clouds = [];
+    for (let i = 0; i < 9; i++) {
+      this.clouds.push({
+        x: this.rng() * 3800 + 100, y: 60 + this.rng() * 420,
+        rx: 90 + this.rng() * 110, ry: 26 + this.rng() * 22,
+        solid: i % 3 === 0, drift: 0.05 + this.rng() * 0.12, seed: this.rng() * 6.28,
+      });
+    }
+    this.birds = [];
+    for (let i = 0; i < 7; i++) {
+      this.birds.push({ x: this.rng() * 3600, y: 80 + this.rng() * 260, v: 0.4 + this.rng() * 0.7, ph: this.rng() * 6.28 });
+    }
+    this.rings = [
+      { x: 1500, y: 330, r: 52, hit: false },
+      { x: 2100, y: 150, r: 52, hit: false },
+      { x: 2750, y: 320, r: 52, hit: false },
+    ];
+    this.fx = [];        // smoke / dust / sparks / confetti
+    this.debris = [];    // wreckage resting on the grass
+    this.slowmo = 0;     // slow-motion timer after a big breakup
+    this.shake = 0;
   }
-  G.screen = 'play';
+  addFx(kind, x, y, n, spread) {
+    for (let i = 0; i < n; i++) {
+      const a = this.rng() * 6.283, s = (0.4 + this.rng() * 1.6) * (spread || 1);
+      this.fx.push({ kind, x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 0.4, life: 1, decay: 0.008 + this.rng() * 0.02, size: 3 + this.rng() * 7 });
+    }
+    if (this.fx.length > 500) this.fx.splice(0, this.fx.length - 500);
+  }
+  update(dt, engine) {
+    for (const c of this.clouds) { c.x += c.drift * dt * 60; if (c.x > 4100) c.x = -200; }
+    for (const b of this.birds) { b.x += b.v * dt * 60; b.ph += dt * 6; if (b.x > 4100) { b.x = -80; b.y = 80 + this.rng() * 260; } }
+    for (const f of this.fx) {
+      f.x += f.vx * dt * 60; f.y += f.vy * dt * 60;
+      if (f.kind === 'smoke') { f.vy -= 0.008; f.vx *= 0.995; f.size += 0.12; }
+      if (f.kind === 'dust') { f.vy += 0.02; f.vx *= 0.97; }
+      if (f.kind === 'spark') { f.vy += 0.05; }
+      if (f.kind === 'debris') { f.vy += 0.06; f.vx *= 0.99; if (f.y > CFG.GROUND_Y - 4) { f.y = CFG.GROUND_Y - 4; f.vy = 0; f.vx *= 0.9; } }
+      f.life -= f.decay * dt * 60;
+    }
+    this.fx = this.fx.filter(f => f.life > 0);
+    if (this.slowmo > 0) this.slowmo -= dt;
+    if (this.shake > 0) this.shake = Math.max(0, this.shake - dt * 3);
+    // engine solid clouds = the solid ones, in world coords
+    engine.clouds = this.clouds.filter(c => c.solid).map(c => ({ x: c.x, y: c.y, rx: c.rx, ry: c.ry }));
+  }
+  // Machine centre (average of live parts) for camera + challenge checks.
+  machineCenter(parts) {
+    let x = 0, y = 0, n = 0;
+    for (const part of parts) for (const p of part.particles) {
+      if (p.dead || p.kind === 'ball') continue;
+      x += p.x; y += p.y; n++;
+    }
+    if (!n) return null;
+    return { x: x / n, y: y / n, n };
+  }
+  altitudeMeters(y) { return Math.max(0, Math.round((CFG.GROUND_Y - y) / CFG.PIXELS_PER_METER)); }
 }
 
-export function towerHeight(G) {
-  let top = WORLD.groundY;
-  for (const p of G.engine.particles) if (p.y < top) top = p.y;
-  return WORLD.groundY - top;
-}
-
-export function updateChallenge(G, dt) {
-  const cs = G.challengeState;
-  if (!cs || cs.won) return;
-  cs.t += dt;
-  if (G.challenge === 'bridge') {
-    const ball = G.parts.find((p) => p.kind === 'ball');
-    if (ball && ball.pts[0].x > G.flagX && ball.pts[0].y > WORLD.groundY - 60) {
-      const used = G.parts.length;
-      cs.stars = used <= 8 ? 3 : used <= 14 ? 2 : 1;
-      winChallenge(G, `Bridge crossed! The ball reached the flag.`);
-    }
-  } else if (G.challenge === 'tower') {
-    const h = towerHeight(G);
-    G.bestHeight = Math.max(G.bestHeight || 0, h);
-    if (cs.t > 60) { // time up: score the best height held
-      cs.stars = h >= 420 ? 3 : h >= 300 ? 2 : h >= 180 ? 1 : 0;
-      if (cs.stars > 0) winChallenge(G, `Tower held at ${Math.round(h)}px tall!`);
-      else { G.message = 'Time! Tower too short — try again (R).'; cs.won = false; G.screen = 'play'; }
-      return;
-    }
-    if (h >= 180) {
-      cs.holdT += dt;
-      if (cs.holdT >= 5) {
-        cs.stars = h >= 420 ? 3 : h >= 300 ? 2 : 1;
-        winChallenge(G, `Tower held 5s at ${Math.round(h)}px tall!`);
+// Challenge progress + stars. One job: decide when a challenge is won.
+export class ChallengeRun {
+  constructor() { this.reset('free'); }
+  reset(id) {
+    this.id = id;
+    this.def = CHALLENGES.find(c => c.id === id) || CHALLENGES[0];
+    this.elapsed = 0; this.hold = 0; this.ringsHit = 0;
+    this.won = false; this.stars = 0; this.score = 0; this.bestAlt = 0;
+    this.message = '';
+  }
+  update(dt, engine, parts, world) {
+    if (this.won || !engine.running) return;
+    const c = world.machineCenter(parts);
+    if (!c) return;
+    const alt = world.altitudeMeters(c.y);
+    this.bestAlt = Math.max(this.bestAlt, alt);
+    this.score = Math.max(this.score, alt * 10 + this.ringsHit * 500);
+    if (this.id === 'aloft') {
+      const airborne = alt > 25 && !parts.some(pt => pt.particles.some(p => p.grounded));
+      this.elapsed = airborne ? this.elapsed + dt : 0;
+      if (this.elapsed >= 20) this.finish(3, 'STAYED ALOFT 20s!');
+    } else if (this.id === 'rings') {
+      for (const r of world.rings) {
+        if (!r.hit && Math.hypot(c.x - r.x, c.y - r.y) < r.r) {
+          r.hit = true; this.ringsHit++; this.score += 500;
+          world.addFx('spark', r.x, r.y, 26, 1.6);
+        }
       }
-    } else cs.holdT = 0;
-  } else if (G.challenge === 'launch') {
-    const ball = G.parts.find((p) => p.kind === 'ball');
-    const t = G.target;
-    if (ball && t && Math.hypot(ball.pts[0].x - t.x, ball.pts[0].y - t.y) < t.r) {
-      cs.stars = G.parts.length <= 6 ? 3 : G.parts.length <= 10 ? 2 : 1;
-      winChallenge(G, 'Bullseye! The ball landed in the target ring.');
+      if (this.ringsHit >= 3) this.finish(3, 'ALL 3 RINGS!');
+    } else if (this.id === 'lifter') {
+      const crate = parts.find(p => p.type === 'crate');
+      if (crate) {
+        const cy = crate.particles.reduce((s, p) => s + p.y, 0) / crate.particles.length;
+        const calt = world.altitudeMeters(cy);
+        this.hold = calt >= 100 ? this.hold + dt : 0;
+        if (this.hold >= 5) this.finish(3, 'CRATE HELD AT 100 m!');
+      }
+    } else {
+      this.score = Math.max(this.score, alt * 10);
     }
   }
+  finish(stars, msg) {
+    this.won = true; this.stars = stars; this.message = msg;
+    this.score += 1000;
+  }
 }
-
-function winChallenge(G, text) {
-  const cs = G.challengeState;
-  cs.won = true;
-  G.score += cs.stars * 500;
-  G.stars[G.challenge] = Math.max(G.stars[G.challenge] || 0, cs.stars);
-  G.message = text + `  ★`.repeat(cs.stars) + `  +${cs.stars * 500} pts`;
-  G.sfx('fanfare');
-  addBurst(G, 800, 300, 40, '#ffd94a');
-  G.slowmo = 0.6;
-}
+export function starsFor(run) { return run.won ? run.stars : 0; }
+export { clamp };

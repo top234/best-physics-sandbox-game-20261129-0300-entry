@@ -1,111 +1,126 @@
-// WRECKYARD staged shots: ?shot=collapse|build|vehicle|bridge&seed=N renders
-// a deterministic mid-action scene from the game itself, for screenshots.
-import { WORLD, rng } from './config.js';
-import { spawnPart } from './parts.js';
-import { stepEngine } from './engine.js';
-import { startChallenge, addBurst } from './world.js';
+// SKYHOOK staged shots: deterministic scenes for the four screenshots.
+// One job: build a dramatic machine, run the physics, park the camera.
+import { CFG } from './config.js';
+import * as Parts from './parts.js';
 
-function preStep(G, frames) {
-  for (let i = 0; i < frames; i++) stepEngine(G.engine, G, 1 / 60);
+function frame(engine, parts, x, y, w, h) {
+  const tl = Parts.spawnWood(engine, x, y, x + w, y);
+  const tr = Parts.spawnWood(engine, x + w, y, x + w, y - h);
+  const tp = Parts.spawnWood(engine, x + w, y - h, x, y - h);
+  const lf = Parts.spawnWood(engine, x, y - h, x, y);
+  const dg = Parts.spawnWood(engine, x, y, x + w, y - h);
+  return [tl, tr, tp, lf, dg].filter(Boolean);
 }
 
-function beamRow(G, y, x0, x1, kind, r) {
-  const n = 5;
+export function buildFlyingMachine(engine, parts, cx, cy) {
+  // cx,cy = centre of the frame. Returns the parts list.
+  const made = frame(engine, parts, cx - 55, cy + 40, 110, 70);
+  parts.push(...made);
+  const b1 = Parts.spawnBalloon(engine, cx - 60, cy - 110);
+  const b2 = Parts.spawnBalloon(engine, cx, cy - 130);
+  const b3 = Parts.spawnBalloon(engine, cx + 60, cy - 110);
+  parts.push(b1, b2, b3);
+  const p1 = Parts.spawnProp(engine, cx - 75, cy + 10);
+  const p2 = Parts.spawnProp(engine, cx + 75, cy + 10);
+  if (p1) { p1.particles[0].angle = Math.PI; parts.push(p1); }
+  if (p2) { p2.particles[0].angle = 0; parts.push(p2); }
+  const r = Parts.spawnRocket(engine, cx, cy + 55);
+  if (r) { r.particles[0].angle = -Math.PI / 2; r.particles[0].thrust = 2.0; parts.push(r); }
+  const w1 = Parts.spawnWheel(engine, cx - 45, cy + 55);
+  const w2 = Parts.spawnWheel(engine, cx + 45, cy + 55);
+  if (w1) parts.push(w1);
+  if (w2) parts.push(w2);
+  return made;
+}
+
+export function weldNearby(engine, parts, x1, y1, x2, y2) {
+  // connect two existing points with a rope (used to hang cargo)
+  const rope = Parts.spawnRope(engine, x1, y1, x2, y2);
+  if (rope) parts.push(rope);
+  return rope;
+}
+
+// Run the engine N fixed steps, swallowing events into fx.
+function runSteps(engine, world, n, emit) {
   for (let i = 0; i < n; i++) {
-    const x = x0 + ((x1 - x0) * i) / (n - 1);
-    spawnPart(G, kind, x, y + (r() - 0.5) * 6, { angle: (r() - 0.5) * 0.12, len: 130 });
+    engine.step(1 / 60, (e) => {
+      if (e.type === 'snap') { world.addFx('spark', e.x, e.y, 10, 1); world.addFx('debris', e.x, e.y, 6, 1.2); }
+      if (e.type === 'pop') { world.addFx('spark', e.x, e.y, 18, 1.5); }
+      if (e.type === 'impact') { world.addFx('dust', e.x, e.y - 6, 8, 1); }
+    });
+    if (emit) emit(i);
   }
 }
 
-export function buildShot(G, name, seed) {
-  const r = rng(seed || 11);
-  G.shotMode = name;
-  G.screen = 'play';
-  G.showHelp = false;
-  G.simRunning = true;
-  G.audio.musicOn = false;
-  if (name === 'collapse') {
-    // Tall tower, mid-collapse: stacked crates + beams, leaning, ball smashing in.
-    G.challenge = 'free'; G.gap = [0, 0];
-    for (let lvl = 0; lvl < 6; lvl++) {
-      const y = WORLD.groundY - 30 - lvl * 62;
-      const lean = lvl * 7;
-      spawnPart(G, 'crate', 800 + lean, y);
-      spawnPart(G, 'crate', 800 + lean + 58, y);
-      beamRow(G, y - 34, 760 + lean, 900 + lean, lvl % 2 ? 'wood' : 'steel', r);
+export function buildShot(engine, parts, world, run, cam, kind) {
+  engine.clear(); parts.length = 0;
+  world.fx = []; world.debris = [];
+  engine.running = kind !== 'build';
+  let camTarget = { x: 650, y: 330 };
+  if (kind === 'flight') {
+    buildFlyingMachine(engine, parts, 900, 330);
+    engine.running = true;
+    runSteps(engine, world, 150, (i) => {
+      if (i % 6 === 0) {
+        const c = world.machineCenter(parts);
+        if (c) world.addFx('smoke', c.x - 90, c.y + 30, 2, 0.6);
+      }
+    });
+    camTarget = { x: 900, y: 300 };
+    cam.zoom = 1;
+  } else if (kind === 'crash') {
+    buildFlyingMachine(engine, parts, 900, 330);
+    engine.running = true;
+    runSteps(engine, world, 120);
+    // tear the machine apart: snap its frame links, pop one balloon
+    let snapped = 0;
+    for (const c of engine.constraints) {
+      if (!c.dead && c.kind === 'beam' && snapped < 4) { c.dead = true; world.addFx('spark', (c.a.x + c.b.x) / 2, (c.a.y + c.b.y) / 2, 16, 1.8); snapped++; }
     }
-    const ball = spawnPart(G, 'ball', 560, 180);
-    ball.pts[0].px = ball.pts[0].x - 9; // incoming velocity
-    spawnPart(G, 'wheel', 1050, WORLD.groundY - 60);
-    spawnPart(G, 'wheel', 1150, WORLD.groundY - 26);
-    spawnPart(G, 'balloon', 300, 220); // free balloon drifting up
-    preStep(G, 62);
-    addBurst(G, 820, 420, 26, '#c9a86a');
-    addBurst(G, 700, 500, 18, '#e8d199');
-    G.slowmo = 0.5;
-  } else if (name === 'build') {
-    // Half-finished house frame: posts + top/mid beams + steel diagonal,
-    // every joint welded to a shared particle, so the frame stands as one.
-    G.challenge = 'free'; G.gap = [0, 0];
-    spawnPart(G, 'wood', 660, 560, { angle: Math.PI / 2, len: 160 });
-    spawnPart(G, 'wood', 800, 560, { angle: Math.PI / 2, len: 160 });
-    spawnPart(G, 'wood', 730, 480, { angle: 0, len: 140 });
-    spawnPart(G, 'wood', 730, 560, { angle: 0, len: 140 });
-    spawnPart(G, 'steel', 730, 560, { angle: -0.85, len: 212 });
-    spawnPart(G, 'balloon', 980, 260); // free balloon drifting up
-    spawnPart(G, 'crate', 950, WORLD.groundY - 36);
-    const w = spawnPart(G, 'wheel', 1060, WORLD.groundY - 26);
-    w.pts[0].px = w.pts[0].x - 4;
-    const b = spawnPart(G, 'ball', 1150, 300);
-    b.pts[0].px = b.pts[0].x - 2;
-    preStep(G, 14);
-    // Ghost beam being dragged onto the frame — the build interaction.
-    G.tool.dragStart = { x: 660, y: 480 };
-    G.tool.dragCur = { x: 800, y: 430 };
-    G.tool.selected = 'wood';
-    addBurst(G, 1060, WORLD.groundY - 20, 10, '#c9a86a');
-  } else if (name === 'vehicle') {
-    // Motor car mid-jump: spawned airborne with matched speed, so the loose
-    // assembly flies as one piece (free fall acts on every part equally).
-    G.challenge = 'free'; G.gap = [0, 0];
-    spawnPart(G, 'crate', 500, WORLD.groundY - 36);
-    spawnPart(G, 'crate', 500, WORLD.groundY - 92);
-    const mark = G.engine.particles.length; // car particles start here
-    spawnPart(G, 'wood', 650, 320, { angle: 0, len: 150 });
-    spawnPart(G, 'steel', 650, 302, { angle: 0, len: 90 });
-    spawnPart(G, 'wheel', 595, 356);
-    spawnPart(G, 'wheel', 705, 356);
-    // Matched rightward speed on every car particle (verlet substeps double
-    // the stored offset, so 5/step here flies at ~10/step).
-    for (let i = mark; i < G.engine.particles.length; i++) G.engine.particles[i].px = G.engine.particles[i].x - 5;
-    spawnPart(G, 'balloon', 350, 280); // free balloon drifting up
-    spawnPart(G, 'ball', 1250, WORLD.groundY - 100);
-    preStep(G, 24);
-    addBurst(G, 560, WORLD.groundY - 100, 16, '#c9a86a');
-  } else if (name === 'bridge') {
-    // Player bridge complete: beams welded end-to-end (endpoints within
-    // snap range), anchored to both crates, ball rolling across to the flag.
-    startChallenge(G, 'bridge');
-    for (const cx of [800, 920, 1045]) {
-      spawnPart(G, 'wood', cx, WORLD.groundY - 14, { angle: 0, len: 130 });
+    for (const p of engine.particles) {
+      if (p.kind === 'balloon' && !p.popped) { p.popped = true; world.addFx('spark', p.x, p.y, 20, 1.6); break; }
     }
-    // Pier: two crates on the pit floor propping the bridge mid-span.
-    spawnPart(G, 'crate', 875, 662);
-    spawnPart(G, 'crate', 925, 662);
-    const w = spawnPart(G, 'wheel', 660, WORLD.groundY - 28);
-    w.pts[0].px = w.pts[0].x - 3;
-    const ball = G.parts.find((p) => p.kind === 'ball');
-    if (ball) { ball.pts[0].x = 790; ball.pts[0].y = WORLD.groundY - 38; ball.pts[0].px = ball.pts[0].x - 6; ball.pts[0].py = ball.pts[0].y; }
-    preStep(G, 26);
-    addBurst(G, 790, WORLD.groundY - 30, 10, '#c9a86a');
+    world.shake = 1;
+    runSteps(engine, world, 45, (i) => {
+      if (i % 4 === 0) world.addFx('debris', 900 + (Math.random() - 0.5) * 160, 330, 2, 1.4);
+    });
+    camTarget = { x: 900, y: 330 };
+    cam.zoom = 1;
+  } else if (kind === 'build') {
+    // half-built machine on the launchpad, tools ready, sim paused
+    frame(engine, parts, 595, 600, 110, 70);
+    const b1 = Parts.spawnBalloon(engine, 590, 470);
+    const b2 = Parts.spawnBalloon(engine, 710, 470);
+    if (b1) parts.push(b1);
+    if (b2) parts.push(b2);
+    const pr = Parts.spawnProp(engine, 770, 570);
+    if (pr) parts.push(pr);
+    const wh = Parts.spawnWheel(engine, 610, 615);
+    if (wh) parts.push(wh);
+    const cr = Parts.spawnCrate(engine, 830, 610);
+    if (cr) parts.push(cr);
+    engine.running = false;
+    camTarget = { x: 680, y: 380 };
+    cam.zoom = 1.05;
+  } else { // rings
+    buildFlyingMachine(engine, parts, 1420, 360);
+    const crate = Parts.spawnCrate(engine, 1420, 520);
+    if (crate) {
+      parts.push(crate);
+      weldNearby(engine, parts, 1420, 400, 1420, 494);
+    }
+    world.rings[0].hit = true; run.ringsHit = 1;
+    engine.running = true;
+    runSteps(engine, world, 90, (i) => {
+      if (i % 6 === 0) {
+        const c = world.machineCenter(parts);
+        if (c) world.addFx('smoke', c.x - 90, c.y + 30, 2, 0.6);
+      }
+    });
+    camTarget = { x: 1560, y: 330 };
+    cam.zoom = 1;
   }
-  G.message = '';
-  // Freeze at the staged instant (the screenshot is taken ~2s after load):
-  // without this the tower finishes collapsing and the car lands first.
-  // The bridge shot keeps running: the ball needs the live second to
-  // roll across and trigger the win banner.
-  if (name !== 'bridge') {
-    G.simRunning = false;
-    for (const d of G.dust) d.life = 3;
-  }
+  cam.x = camTarget.x; cam.y = camTarget.y; cam.clamp();
+  return camTarget;
 }
+export { CFG };

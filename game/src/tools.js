@@ -1,92 +1,59 @@
-// WRECKYARD tools: toolbar selection, drag-to-place beams/ropes/springs,
-// click-to-spawn, erase and grab. All tool state lives on G.tool.
-import { TOOL_ORDER } from './config.js';
-import { spawnPart, partAt, removePartById } from './parts.js';
+// SKYHOOK toolbar + build actions: what a click or drag does.
+// One job: turn pointer input into parts, erases and grabs.
+import { CFG, PART_DEFS } from './config.js';
+import * as Parts from './parts.js';
 
-export function createToolState() {
-  return {
-    selected: 'wood',   // current part kind
-    mode: 'build',       // build | erase | grab
-    dragStart: null,     // {x,y} world point where a drag began
-    dragCur: null,       // current world point while dragging
-    grabbed: null,       // particle being dragged during simulation
-    grabOffset: null,
-  };
-}
+export const DRAG_TOOLS = new Set(['wood', 'steel', 'rope', 'spring']);
 
-export function selectTool(G, kind) {
-  if (TOOL_ORDER.includes(kind)) { G.tool.selected = kind; G.tool.mode = 'build'; }
-}
-
-export function cycleTool(G, dir) {
-  const i = TOOL_ORDER.indexOf(G.tool.selected);
-  G.tool.selected = TOOL_ORDER[(i + dir + TOOL_ORDER.length) % TOOL_ORDER.length];
-  G.tool.mode = 'build';
-}
-
-// Mouse down in world coordinates.
-export function toolDown(G, x, y, button) {
-  const t = G.tool;
-  if (button === 2 || t.mode === 'erase') {
-    const part = partAt(G, x, y);
-    if (part) { removePartById(G, part.id); G.sfx('erase'); G.dust.push({ x, y, n: 8, color: '#c9a86a' }); }
-    return;
+export class Toolbar {
+  constructor() { this.selected = 'wood'; this.slots = PART_DEFS; }
+  select(id) { if (this.slots.some(s => s.id === id)) this.selected = id; }
+  selectByKey(key) {
+    const d = this.slots.find(s => s.key === key);
+    if (d) this.selected = d.id;
   }
-  if (G.simRunning && t.selected !== 'rope' && t.selected !== 'spring') {
-    // Grab a part and drag it while the sim runs.
-    const part = partAt(G, x, y);
-    if (part) {
-      t.grabbed = part.pts[0];
-      t.grabOffset = { x: part.pts[0].x - x, y: part.pts[0].y - y };
-      t.mode = 'grab';
-      return;
+  // pixel rect of a toolbar slot, for hit-testing and drawing
+  slotRect(i) {
+    const n = this.slots.length;
+    const w = (CFG.W - 24) / n;
+    return { x: 12 + i * w, y: CFG.H - CFG.TOOLBAR_H + 8, w: w - 6, h: CFG.TOOLBAR_H - 16 };
+  }
+  hit(x, y) {
+    for (let i = 0; i < this.slots.length; i++) {
+      const r = this.slotRect(i);
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return this.slots[i].id;
+    }
+    return null;
+  }
+}
+
+// Place one part for the current tool. Returns the new part or null.
+export function placePart(engine, toolId, x1, y1, x2, y2) {
+  switch (toolId) {
+    case 'wood': return Parts.spawnWood(engine, x1, y1, x2, y2);
+    case 'steel': return Parts.spawnSteel(engine, x1, y1, x2, y2);
+    case 'balloon': return Parts.spawnBalloon(engine, x1, y1);
+    case 'prop': return Parts.spawnProp(engine, x1, y1);
+    case 'rocket': return Parts.spawnRocket(engine, x1, y1);
+    case 'cannon': return Parts.spawnCannon(engine, x1, y1);
+    case 'wheel': return Parts.spawnWheel(engine, x1, y1);
+    case 'rope': return Parts.spawnRope(engine, x1, y1, x2, y2);
+    case 'spring': return Parts.spawnSpring(engine, x1, y1, x2, y2);
+    case 'crate': return Parts.spawnCrate(engine, x1, y1);
+    default: return null;
+  }
+}
+
+// Nearest part to a point (for erase / grab).
+export function partAt(engine, parts, x, y, maxD) {
+  let best = null, bd = maxD || 34;
+  for (const part of parts) {
+    for (const p of part.particles) {
+      if (p.dead) continue;
+      const d = Math.hypot(p.x - x, p.y - y);
+      const rr = Math.max(bd, p.r + 6);
+      if (d < rr && d < bd + p.r) { if (d - p.r < bd) { bd = d - p.r; best = part; } }
     }
   }
-  t.dragStart = { x, y };
-  t.dragCur = { x, y };
-}
-
-export function toolMove(G, x, y) {
-  const t = G.tool;
-  if (t.grabbed) {
-    // Drag the grabbed particle toward the cursor (strong spring pull).
-    const p = t.grabbed;
-    p.x = x + (t.grabOffset?.x || 0);
-    p.y = y + (t.grabOffset?.y || 0);
-    p.px = p.x; p.py = p.y;
-    return;
-  }
-  if (t.dragStart) t.dragCur = { x, y };
-}
-
-export function toolUp(G, x, y) {
-  const t = G.tool;
-  if (t.grabbed) { t.grabbed = null; t.mode = 'build'; return; }
-  if (!t.dragStart) return;
-  const s = t.dragStart, kind = t.selected;
-  const dist = Math.hypot(x - s.x, y - s.y);
-  if (kind === 'wood' || kind === 'steel') {
-    if (dist > 24) {
-      const ang = Math.atan2(y - s.y, x - s.x);
-      spawnPart(G, kind, (s.x + x) / 2, (s.y + y) / 2, { len: Math.min(260, Math.max(40, dist)), angle: ang });
-      G.sfx('place');
-    } else {
-      spawnPart(G, kind, s.x, s.y, { angle: 0 });
-      G.sfx('place');
-    }
-  } else if (kind === 'rope' || kind === 'spring') {
-    if (dist > 30) { spawnPart(G, kind, s.x, s.y, { x2: x, y2: y }); G.sfx('place'); }
-  } else {
-    spawnPart(G, kind, x, y);
-    G.sfx('place');
-  }
-  t.dragStart = null; t.dragCur = null;
-}
-
-export function clearAll(G) {
-  G.engine.particles.length = 0;
-  G.engine.constraints.length = 0;
-  G.parts.length = 0;
-  G.dust.length = 0;
-  G.score = 0;
+  return best;
 }

@@ -1,4 +1,6 @@
-/* WRECKYARD: full-window canvas, warm yard backdrop behind it. */
-html, body { margin: 0; height: 100%; overflow: hidden; background: #f08a5c; }
-#game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; }
-#status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 100%; height: 100%; background: #0b2a4a; overflow: hidden; }
+body { font-family: "Trebuchet MS", Verdana, sans-serif; }
+#wrap { width: 100vw; height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; background: linear-gradient(#7ec8f7, #bfe6fb); }
+#game { width: min(100vw, 177.78vh); height: min(100vh, 56.25vw); display: block; background: #8ec9f2; cursor: crosshair; box-shadow: 0 0 40px rgba(0,0,0,.35); }
+#hint { color: #123; font-size: 15px; font-weight: bold; padding: 6px 10px; text-align: center; }

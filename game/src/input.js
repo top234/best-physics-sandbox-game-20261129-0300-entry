@@ -1,84 +1,69 @@
-// WRECKYARD input: mouse (place / erase / grab / zoom), keyboard shortcuts
-// and the camera (pan + zoom). Screen <-> world conversion lives here.
-import { WORLD, clamp } from './config.js';
-import { selectTool, cycleTool, toolDown, toolMove, toolUp } from './tools.js';
+// SKYHOOK input: camera (pan / zoom / follow) and pointer + keyboard wiring.
+// One job: turn raw browser events into game-space actions.
+import { CFG, clamp } from './config.js';
 
-export function createCamera() {
-  return { x: 0, y: 0, zoom: 0.8, tx: 0, ty: 0, tzoom: 0.8 };
+export class Camera {
+  constructor() { this.x = 640; this.y = 320; this.zoom = 1; }
+  screenToWorld(sx, sy) {
+    return { x: (sx - CFG.W / 2) / this.zoom + this.x, y: (sy - CFG.H / 2) / this.zoom + this.y };
+  }
+  worldToScreen(wx, wy) {
+    return { x: (wx - this.x) * this.zoom + CFG.W / 2, y: (wy - this.y) * this.zoom + CFG.H / 2 };
+  }
+  follow(tx, ty, dt) {
+    const k = 1 - Math.pow(0.02, dt);
+    this.x += (tx - this.x) * k; this.y += (ty - this.y) * k;
+    this.clamp();
+  }
+  clamp() {
+    const vw = CFG.W / 2 / this.zoom, vh = CFG.H / 2 / this.zoom;
+    this.x = clamp(this.x, vw - 200, 4000 - vw + 200);
+    this.y = clamp(this.y, -1400 + vh, CFG.GROUND_Y + 120 - vh);
+  }
+  zoomAt(sx, sy, factor) {
+    const before = this.screenToWorld(sx, sy);
+    this.zoom = clamp(this.zoom * factor, 0.45, 2.2);
+    const after = this.screenToWorld(sx, sy);
+    this.x += before.x - after.x; this.y += before.y - after.y;
+    this.clamp();
+  }
 }
 
-export function screenToWorld(cam, sx, sy, cw, ch) {
-  return {
-    x: (sx - cw / 2) / cam.zoom + cam.x + WORLD.width / 2,
-    y: (sy - ch / 2) / cam.zoom + cam.y + WORLD.height / 2,
-  };
-}
-
-export function fitCamera(cam, cw, ch) {
-  cam.tzoom = Math.min(cw / WORLD.width, ch / WORLD.height) * 0.98;
-  cam.zoom = cam.tzoom;
-  cam.x = 0; cam.y = 0; cam.tx = 0; cam.ty = 0;
-}
-
-export function bindInput(G, canvas) {
-  const cam = G.camera;
-  const pos = (e) => {
-    const r = canvas.getBoundingClientRect();
-    const sx = (e.clientX - r.left) * (canvas.width / r.width);
-    const sy = (e.clientY - r.top) * (canvas.height / r.height);
-    return screenToWorld(cam, sx, sy, canvas.width, canvas.height);
-  };
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-  canvas.addEventListener('mousedown', (e) => {
-    G.audio.ensure();
-    const r = canvas.getBoundingClientRect();
-    const sx = (e.clientX - r.left) * (canvas.width / r.width);
-    const sy = (e.clientY - r.top) * (canvas.height / r.height);
-    // UI clicks (title buttons, toolbar) eat the event first.
-    if (G.uiHit && G.uiHit(sx, sy, canvas.width, canvas.height)) return;
-    const w = pos(e);
-    toolDown(G, w.x, w.y, e.button);
-  });
-  canvas.addEventListener('mousemove', (e) => {
-    const w = pos(e);
-    G.mouse = w;
-    toolMove(G, w.x, w.y);
-  });
-  canvas.addEventListener('mouseup', (e) => {
-    const w = pos(e);
-    toolUp(G, w.x, w.y);
-  });
-  canvas.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    cam.tzoom = clamp(cam.tzoom * (e.deltaY < 0 ? 1.12 : 0.89), 0.45, 2.2);
-  }, { passive: false });
-
-  window.addEventListener('keydown', (e) => {
-    if (e.repeat) return;
-    const k = e.key.toLowerCase();
-    G.audio.ensure();
-    if (k === ' ') { e.preventDefault(); toggleSim(G); }
-    else if (k >= '1' && k <= '8') selectTool(G, ['wood', 'steel', 'wheel', 'balloon', 'rope', 'spring', 'ball', 'crate'][+k - 1]);
-    else if (k === 'b') G.tool.mode = 'build';
-    else if (k === 'e') G.tool.mode = G.tool.mode === 'erase' ? 'build' : 'erase';
-    else if (k === 'c') { import('./tools.js').then((m) => m.clearAll(G)); }
-    else if (k === 'r') resetYard(G);
-    else if (k === 'g') G.gravityMode = G.gravityMode === 'normal' ? 'low' : G.gravityMode === 'low' ? 'flip' : 'normal';
-    else if (k === 'w') G.wind = G.wind === 0 ? 1 : G.wind === 1 ? -1 : 0;
-    else if (k === 'h') G.showHelp = !G.showHelp;
-    else if (k === 'm') { G.audio.muted = !G.audio.muted; }
-    else if (k === 'tab') { e.preventDefault(); cycleTool(G, 1); }
-    else if (k === 'escape') { G.screen = G.screen === 'title' ? 'play' : 'title'; }
-  });
-}
-
-export function toggleSim(G) {
-  G.simRunning = !G.simRunning;
-  G.sfx('click');
-  if (G.simRunning) G.audio.musicOn = true;
-}
-
-export function resetYard(G) {
-  // Re-run the current challenge setup (or clear free play).
-  import('./world.js').then((m) => m.startChallenge(G, G.challenge));
+export class Input {
+  // hooks: onDown(wx,wy,sx,sy,button) onMove(wx,wy,sx,sy,down) onUp(wx,wy)
+  //        onWheel(deltaY,sx,sy) onKey(code) onToolbar(id)
+  constructor(canvas, cam, hooks) {
+    this.canvas = canvas; this.cam = cam; this.hooks = hooks;
+    this.down = false; this.button = 0; this.sx = 0; this.sy = 0;
+  }
+  _pos(e) {
+    const r = this.canvas.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * (CFG.W / r.width), y: (e.clientY - r.top) * (CFG.H / r.height) };
+  }
+  attach() {
+    const cv = this.canvas, h = this.hooks;
+    cv.addEventListener('contextmenu', e => e.preventDefault());
+    cv.addEventListener('mousedown', e => {
+      const p = this._pos(e); this.down = true; this.button = e.button; this.sx = p.x; this.sy = p.y;
+      const w = this.cam.screenToWorld(p.x, p.y);
+      h.onDown(w.x, w.y, p.x, p.y, e.button);
+    });
+    cv.addEventListener('mousemove', e => {
+      const p = this._pos(e); this.sx = p.x; this.sy = p.y;
+      const w = this.cam.screenToWorld(p.x, p.y);
+      h.onMove(w.x, w.y, p.x, p.y, this.down);
+    });
+    window.addEventListener('mouseup', e => {
+      if (!this.down) return; this.down = false;
+      const p = this._pos(e);
+      const w = this.cam.screenToWorld(p.x, p.y);
+      h.onUp(w.x, w.y, p.x, p.y, this.button);
+    });
+    cv.addEventListener('wheel', e => { e.preventDefault(); const p = this._pos(e); h.onWheel(e.deltaY, p.x, p.y); }, { passive: false });
+    window.addEventListener('keydown', e => {
+      if (e.repeat) return;
+      if (['Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
+      h.onKey(e.code, e.key);
+    });
+  }
 }

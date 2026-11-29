@@ -1,152 +1,137 @@
-// WRECKYARD parts: factories that turn a tool + a point into physics bodies.
-// Beam ends snap ("weld") to any nearby particle, so structures join up.
-import { PART_TYPES } from './config.js';
-import { addParticle, addConstraint, removePart } from './engine.js';
+// SKYHOOK part factory: every buildable piece is born here.
+// A part owns its particles + constraints; the engine owns the motion.
+import { Particle, Constraint } from './engine.js';
+import { CFG, dist } from './config.js';
 
-function nearestParticle(E, x, y, maxD, excludeId) {
-  let best = null, bd = maxD;
-  for (const p of E.particles) {
-    if (p.partId === excludeId) continue;
-    const d = Math.hypot(p.x - x, p.y - y);
-    if (d < bd) { bd = d; best = p; }
-  }
-  return best;
-}
+let NEXT_ID = 1;
 
-// A foreign particle within maxD of (x,y) — for welding crossings instead
-// of spawning a coincident twin that the solver would blast apart.
-function snapNear(E, x, y, maxD, excludeId) {
-  let best = null, bd = maxD;
-  for (const p of E.particles) {
-    if (p.partId === excludeId) continue;
-    const d = Math.hypot(p.x - x, p.y - y);
-    if (d < bd) { bd = d; best = p; }
-  }
-  return best;
-}
-
-function endpoint(E, G, x, y, mass, kind) {
-  const snap = nearestParticle(E, x, y, 26, -1);
-  if (snap) return snap;
-  return addParticle(E, x, y, { mass, kind, partId: G.nextId, r: 7 });
-}
-
-export function spawnPart(G, kind, x, y, opts = {}) {
-  const E = G.engine, T = PART_TYPES[kind];
-  const id = G.nextId++;
-  const part = { id, kind, pts: [], meta: {} };
-  const mk = (px, py, o) => addParticle(E, px, py, { ...o, partId: id });
-  if (kind === 'wood' || kind === 'steel') {
-    // Segmented beam: particles every ~32px, chained by rods plus a
-    // skip-one rod that resists bending — so balls roll ON the beam
-    // instead of falling between its two end particles.
-    const len = opts.len || T.len;
-    const ang = opts.angle ?? 0;
-    const n = Math.max(2, Math.round(len / 24) + 1);
-    const dx = Math.cos(ang), dy = Math.sin(ang);
-    let prev = null;
-    for (let i = 0; i < n; i++) {
-      const t = i / (n - 1);
-      const px = x + (t - 0.5) * len * dx, py = y + (t - 0.5) * len * dy;
-      let pt, snapped = null;
-      if (i === 0 || i === n - 1) {
-        const before = E.particles.length;
-        pt = endpoint(E, G, px, py, T.mass, kind);
-        // endpoint() reuses a nearby particle when it welds (no new one).
-        if (E.particles.length === before) snapped = pt;
-      } else pt = mk(px, py, { mass: T.mass / n, kind, r: 8 });
-      pt.partId = id;
-      part.pts.push(pt);
-      if (snapped) (part._snaps = part._snaps || []).push({ joint: snapped, end: i === 0 ? 'first' : 'last' });
-      if (prev) addConstraint(E, prev, pt, { type: 'rod', break: T.break, stiff: 1 });
-      if (part.pts.length >= 3) addConstraint(E, part.pts[part.pts.length - 3], pt, { type: 'rod', break: T.break, stiff: 1 });
-      if (part.pts.length >= 4) addConstraint(E, part.pts[part.pts.length - 4], pt, { type: 'rod', break: T.break, stiff: 1 });
-      prev = pt;
-    }
-    // Triangle-brace each welded joint against hinging.
-    for (const sn of part._snaps || []) {
-      const second = sn.end === 'first' ? part.pts[1] : part.pts[part.pts.length - 2];
-      if (!second) continue;
-      for (const c of E.constraints) {
-        const other = c.a === sn.joint ? c.b : c.b === sn.joint ? c.a : null;
-        if (other && other.partId !== id && other !== second) {
-          addConstraint(E, second, other, { type: 'rod', break: T.break, stiff: 1 });
-          break;
-        }
-      }
-    }
-    delete part._snaps;
-    part.meta = { w: T.w, len };
-  } else if (kind === 'wheel') {
-    const p = mk(x, y, { mass: T.mass, kind, r: T.r, motor: true });
-    part.pts = [p]; part.meta = { r: T.r };
-  } else if (kind === 'ball') {
-    const p = mk(x, y, { mass: T.mass, kind, r: T.r });
-    part.pts = [p]; part.meta = { r: T.r };
-  } else if (kind === 'balloon') {
-    const p = mk(x, y, { mass: T.mass, kind, r: T.r, lift: T.lift });
-    part.pts = [p]; part.meta = { r: T.r };
-    // Tie the balloon to whatever it was dropped on.
-    const anchor = nearestParticle(E, x, y + T.r + 10, 60, id);
-    if (anchor) addConstraint(E, p, anchor, { type: 'rope', break: T.break, rest: 46 });
-  } else if (kind === 'crate') {
-    const s = T.size / 2;
-    const c = [[-s, -s], [s, -s], [s, s], [-s, s]].map(([ox, oy]) => snapNear(E, x + ox, y + oy, 12, id) || mk(x + ox, y + oy, { mass: T.mass / 4, kind, r: 8 }));
-    for (let i = 0; i < 4; i++) addConstraint(E, c[i], c[(i + 1) % 4], { type: 'rod', break: 0.6 });
-    addConstraint(E, c[0], c[2], { type: 'rod', break: 9 });
-    addConstraint(E, c[1], c[3], { type: 'rod', break: 9 });
-    part.pts = c; part.meta = { size: T.size };
-  } else if (kind === 'rope') {
-    // opts.x2/y2: chain from (x,y) to (x2,y2).
-    const x2 = opts.x2 ?? x, y2 = opts.y2 ?? y;
-    const dist = Math.hypot(x2 - x, y2 - y);
-    const n = Math.max(2, Math.round(dist / 26));
-    let prev = endpoint(E, G, x, y, T.mass, kind);
-    prev.partId = id;
-    part.pts = [prev];
-    for (let i = 1; i <= n; i++) {
-      const t = i / n;
-      const px = x + (x2 - x) * t, py = y + (y2 - y) * t;
-      const p = i === n ? endpoint(E, G, px, py, T.mass, kind) : mk(px, py, { mass: T.mass, kind, r: 4 });
-      p.partId = id;
-      addConstraint(E, prev, p, { type: 'rope', break: T.break });
-      prev = p; part.pts.push(p);
-    }
-  } else if (kind === 'spring') {
-    const x2 = opts.x2 ?? x + 90, y2 = opts.y2 ?? y;
-    const a = endpoint(E, G, x, y, T.mass, kind);
-    const b = endpoint(E, G, x2, y2, T.mass, kind);
-    a.partId = id; b.partId = id;
-    const rest = Math.hypot(x2 - x, y2 - y) * 0.75;
-    addConstraint(E, a, b, { type: 'spring', break: T.break, rest });
-    part.pts = [a, b]; part.meta = { rest };
-  }
-  G.parts.push(part);
-  G.score += 5;
+export function makePart(type, particles, constraints, extra) {
+  const part = { id: NEXT_ID++, type, particles, constraints, ...(extra || {}) };
+  for (const p of particles) p.part = part;
+  for (const c of constraints) c.part = part;
   return part;
 }
 
-// Part under a world point (for erase / grab).
-export function partAt(G, x, y) {
-  let best = null, bd = Infinity;
-  for (const part of G.parts) {
-    for (const pt of part.pts) {
-      const d = Math.hypot(pt.x - x, pt.y - y);
-      const tol = (part.meta.r || part.meta.size / 2 || 16) + 14;
-      if (d < tol && d < bd) { best = part; bd = d; }
-    }
-    // Beam middle: allow grabbing the middle of a long beam too.
-    if ((part.kind === 'wood' || part.kind === 'steel') && part.pts.length === 2) {
-      const [a, b] = part.pts;
-      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-      const d = Math.hypot(mx - x, my - y);
-      if (d < 22 && d < bd) { best = part; bd = d; }
-    }
+// Weld a particle to the nearest existing particle of another part,
+// so click-spawned pieces actually attach to the machine (a balloon whose
+// anchor floats free, or a prop bolted to nothing, would just drift away).
+export function weldNear(engine, p, maxD, exclude) {
+  let best = null, bd = maxD || 110;
+  for (const q of engine.particles) {
+    if (q === p || q.dead || q.kind === 'ball') continue;
+    if (exclude && exclude.includes(q)) continue;
+    const d = dist(p.x, p.y, q.x, q.y);
+    if (d < bd) { bd = d; best = q; }
+  }
+  if (!best) return null;
+  return engine.addConstraint(new Constraint(p, best, 'beam', 0.5));
+}
+
+// Find an existing particle near (x,y) to weld onto, else null.
+export function snapTarget(engine, x, y) {
+  let best = null, bd = CFG.SNAP_DIST;
+  for (const p of engine.particles) {
+    if (p.dead || p.kind === 'ball') continue;
+    const d = dist(x, y, p.x, p.y);
+    if (d < bd) { bd = d; best = p; }
   }
   return best;
 }
 
-export function removePartById(G, id) {
-  removePart(G.engine, id);
-  G.parts = G.parts.filter((p) => p.id !== id);
+export function spawnWood(engine, x1, y1, x2, y2) {
+  const a = snapTarget(engine, x1, y1) || engine.addParticle(new Particle(x1, y1, 7, 1.0, 'point'));
+  const b = snapTarget(engine, x2, y2) || engine.addParticle(new Particle(x2, y2, 7, 1.0, 'point'));
+  if (a === b) return null;
+  const c = engine.addConstraint(new Constraint(a, b, 'beam', 0.55));
+  return makePart('wood', [a, b], [c]);
+}
+export function spawnSteel(engine, x1, y1, x2, y2) {
+  const a = snapTarget(engine, x1, y1) || engine.addParticle(new Particle(x1, y1, 8, 2.4, 'point'));
+  const b = snapTarget(engine, x2, y2) || engine.addParticle(new Particle(x2, y2, 8, 2.4, 'point'));
+  if (a === b) return null;
+  const c = engine.addConstraint(new Constraint(a, b, 'beam', 0.28));
+  return makePart('steel', [a, b], [c]);
+}
+export function spawnBalloon(engine, x, y) {
+  const p = engine.addParticle(new Particle(x, y, 34, 0.55, 'balloon'));
+  const anchor = engine.addParticle(new Particle(x, y + 46, 5, 0.4, 'point'));
+  const c = engine.addConstraint(new Constraint(p, anchor, 'rope', 0.9));
+  const weld = weldNear(engine, anchor, 110, [p]);
+  const cons = weld ? [c, weld] : [c];
+  return makePart('balloon', [p, anchor], cons, { anchor });
+}
+export function spawnProp(engine, x, y) {
+  const p = engine.addParticle(new Particle(x, y, 12, 1.1, 'prop'));
+  p.angle = 0; // pushes right by default; player rotates with drag direction
+  const weld = weldNear(engine, p, 110, []);
+  return makePart('prop', [p], weld ? [weld] : []);
+}
+export function spawnRocket(engine, x, y) {
+  const p = engine.addParticle(new Particle(x, y, 13, 1.6, 'rocket'));
+  p.angle = -Math.PI / 2; p.thrust = 0;
+  const weld = weldNear(engine, p, 110, []);
+  return makePart('rocket', [p], weld ? [weld] : []);
+}
+export function spawnCannon(engine, x, y) {
+  const p = engine.addParticle(new Particle(x, y, 14, 2.2, 'cannon'));
+  p.angle = -Math.PI / 4; p.cool = 0;
+  const weld = weldNear(engine, p, 110, []);
+  return makePart('cannon', [p], weld ? [weld] : []);
+}
+export function spawnWheel(engine, x, y) {
+  const p = engine.addParticle(new Particle(x, y, 17, 1.4, 'wheel'));
+  const weld = weldNear(engine, p, 110, []);
+  return makePart('wheel', [p], weld ? [weld] : []);
+}
+export function spawnRope(engine, x1, y1, x2, y2) {
+  const a = snapTarget(engine, x1, y1) || engine.addParticle(new Particle(x1, y1, 4, 0.5, 'point'));
+  const b = snapTarget(engine, x2, y2) || engine.addParticle(new Particle(x2, y2, 4, 0.5, 'point'));
+  if (a === b) return null;
+  const c = engine.addConstraint(new Constraint(a, b, 'rope', 1.2));
+  return makePart('rope', [a, b], [c]);
+}
+export function spawnSpring(engine, x1, y1, x2, y2) {
+  const a = snapTarget(engine, x1, y1) || engine.addParticle(new Particle(x1, y1, 6, 0.8, 'point'));
+  const b = snapTarget(engine, x2, y2) || engine.addParticle(new Particle(x2, y2, 6, 0.8, 'point'));
+  if (a === b) return null;
+  const c = engine.addConstraint(new Constraint(a, b, 'spring', 0.9));
+  return makePart('spring', [a, b], [c]);
+}
+export function spawnCrate(engine, x, y) {
+  // a heavy box: 4 corner particles, 6 links (sides + diagonals)
+  const s = 26, m = 3.2;
+  const tl = engine.addParticle(new Particle(x - s, y - s, 7, m, 'corner'));
+  const tr = engine.addParticle(new Particle(x + s, y - s, 7, m, 'corner'));
+  const br = engine.addParticle(new Particle(x + s, y + s, 7, m, 'corner'));
+  const bl = engine.addParticle(new Particle(x - s, y + s, 7, m, 'corner'));
+  const cs = [
+    new Constraint(tl, tr, 'beam', 0.3), new Constraint(tr, br, 'beam', 0.3),
+    new Constraint(br, bl, 'beam', 0.3), new Constraint(bl, tl, 'beam', 0.3),
+    new Constraint(tl, br, 'beam', 0.3), new Constraint(tr, bl, 'beam', 0.3),
+  ];
+  for (const c of cs) engine.addConstraint(c);
+  const weld = weldNear(engine, tl, 110, [tl, tr, br, bl]);
+  if (weld) cs.push(weld);
+  return makePart('crate', [tl, tr, br, bl], cs);
+}
+export function fireCannon(engine, cannonPart) {
+  const p = cannonPart.particles[0];
+  if (!p || p.cool > 0) return null;
+  p.cool = 1.6;
+  const bx = p.x + Math.cos(p.angle) * 30, by = p.y + Math.sin(p.angle) * 30;
+  const ball = engine.addParticle(new Particle(bx, by, 9, 2.0, 'ball'));
+  ball.ox = bx - Math.cos(p.angle) * 14; ball.oy = by - Math.sin(p.angle) * 14;
+  ball.life = 6;
+  return ball;
+}
+// Remove a whole part (and orphaned particles it alone owned).
+export function erasePart(engine, part) {
+  for (const c of part.constraints) engine.removeConstraint(c);
+  for (const p of part.particles) {
+    const shared = engine.constraints.some(c => !c.dead && (c.a === p || c.b === p));
+    const otherPart = engine.particles.some(q => q !== p && !q.dead && q.part && q.part !== part && false);
+    if (!shared && !otherPart) engine.removeParticle(p);
+    else if (p.part === part && p.kind !== 'point') engine.removeParticle(p);
+  }
+  engine.prune();
 }
